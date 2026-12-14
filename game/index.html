@@ -1,0 +1,728 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<title>Tidebound Tactics — 6 Classes · 5 Maps · 48 Abilities, Passives &amp; Effects</title>
+<style>
+  html,body{margin:0;padding:0;background:#06121f;height:100%;overflow:hidden;
+    font-family:Georgia,'Times New Roman',serif;-webkit-user-select:none;user-select:none;
+    -webkit-tap-highlight-color:transparent;touch-action:manipulation}
+  #wrap{position:fixed;inset:0;display:flex;align-items:center;justify-content:center;
+    background:radial-gradient(1200px 500px at 50% 0%,#123a5c 0%,#06121f 70%)}
+  canvas{display:block;box-shadow:0 18px 60px rgba(0,0,0,.65);border-radius:6px;cursor:pointer}
+</style>
+</head>
+<body>
+<div id="wrap"><canvas id="cv" width="1280" height="480"></canvas></div>
+<script>
+'use strict';
+/* =====================================================================
+   TIDEBOUND TACTICS — turn-based tactics on the tilting deck of a
+   sinking ship. Every round the TIDE CLOCK rises: floodwater claims
+   another column of deck from the stern and shoves everyone toward
+   the bow. Hold your ground and drown, or advance and fight.
+   6 unit classes · 5 deck maps · 30 active skills · 6 passives ·
+   12 status effects (= 48 abilities/passives/effects) · 3 enemy AI
+   behaviours (Rusher / Kiter / Guardian) · cover, high ground,
+   powder kegs, damage forecast, miss chance, campaign of 5 maps.
+   Mouse + touch tap + full keyboard. No network, no libraries.
+   ===================================================================== */
+const cv=document.getElementById('cv'), ctx=cv.getContext('2d');
+const W=1280,H=480, COLS=12, ROWS=7, TW=68, TH=54, BX=14, BY=64;
+const clamp=(v,a,b)=>Math.max(a,Math.min(b,v));
+const dist=(a,b)=>Math.abs(a.x-b.x)+Math.abs(a.y-b.y);
+const key=(x,y)=>x+','+y;
+let seed=1234567; const rnd=()=>{seed=(seed*1103515245+12345)&0x7fffffff;return seed/0x7fffffff;};
+
+/* ---------------- 12 status effects (all really tick / modify) ---------------- */
+const EFFECTS={
+ burn:    {name:'Burning',   icon:'🔥',col:'#ff7a2f',tick:-3, desc:'3 fire damage each round'},
+ poison:  {name:'Poisoned',  icon:'☠', col:'#9be15d',tick:-2, desc:'2 poison damage each round'},
+ regen:   {name:'Regenerating',icon:'✚',col:'#5dd39e',tick:4, desc:'heals 4 HP each round'},
+ soak:    {name:'Soaked',    icon:'💧',col:'#4fc3f7',def:-2,  desc:'-2 defence (wet powder, heavy coat)'},
+ weaken:  {name:'Weakened',  icon:'↓', col:'#c39bd3',atk:-3,  desc:'-3 attack'},
+ inspired:{name:'Inspired',  icon:'★', col:'#ffd54f',atk:3,   desc:'+3 attack'},
+ mark:    {name:'Marked',    icon:'◎', col:'#ff5252',hit:25,  desc:'attackers +25% hit chance'},
+ shield:  {name:'Shielded',  icon:'🛡',col:'#90caf9',absorb:8,desc:'absorbs the next 8 damage'},
+ haste:   {name:'Hastened',  icon:'»', col:'#80cbc4',move:2,  desc:'+2 movement'},
+ slowed:  {name:'Slowed',    icon:'«', col:'#b0bec5',move:-2, desc:'-2 movement'},
+ root:    {name:'Netted',    icon:'🕸',col:'#d7ccc8',root:true,desc:'cannot move this round'},
+ stun:    {name:'Stunned',   icon:'✦', col:'#fff176',stun:true,desc:'loses its next activation'},
+};
+const EFFECT_COUNT=Object.keys(EFFECTS).length; // 12
+
+/* ---------------- 6 classes × 5 skills + 1 passive each ----------------
+   skill fields: cd cooldown rounds, rng range, pow damage, heal,
+   aoe radius, fx status applied, push tiles, self/ally targeting.   */
+const CLASSES={
+ captain:{name:'Captain',icon:'⚓',col:'#f4c542',hp:34,move:4,rng:1,atk:9,def:3,
+  passive:'Rally Aura: adjacent allies +2 attack.',
+  skills:[
+   {n:'Cutlass Arc',i:'🗡',cd:0,rng:1,pow:9,desc:'A sweeping cutlass slash.'},
+   {n:'Rallying Cry',i:'📣',cd:3,rng:0,self:1,fx:'inspired',fxTurns:2,aoe:1,ally:1,desc:'Inspire allies around you (+3 ATK).'},
+   {n:'Boarding Hook',i:'🪝',cd:2,rng:3,pow:5,pull:2,desc:'Hook an enemy and drag them 2 tiles closer.'},
+   {n:'Stand Fast',i:'🛡',cd:3,rng:0,self:1,fx:'shield',fxTurns:2,desc:'Gain a shield absorbing 8 damage.'},
+   {n:'Broadside Order',i:'💥',cd:4,rng:4,pow:11,aoe:1,fx:'soak',fxTurns:2,desc:'Call a cannon volley: splash damage + Soaked.'}]},
+ harpooner:{name:'Harpooner',icon:'🎯',col:'#4fc3f7',hp:26,move:4,rng:4,atk:8,def:1,
+  passive:'Deadeye: +15% hit chance beyond range 2.',
+  skills:[
+   {n:'Harpoon Throw',i:'🔱',cd:0,rng:4,pow:8,desc:'A long, heavy harpoon.'},
+   {n:'Pinning Shot',i:'📌',cd:3,rng:4,pow:5,fx:'root',fxTurns:1,desc:'Pin an enemy: damage + Netted.'},
+   {n:'Oil Flask',i:'🫗',cd:3,rng:3,pow:4,aoe:1,fx:'burn',fxTurns:2,desc:'Splash burning oil over an area.'},
+   {n:'Line & Reel',i:'🧵',cd:2,rng:4,pow:4,pull:3,desc:'Reel an enemy 3 tiles toward you — into the tide.'},
+   {n:'Whaler’s Mark',i:'◎',cd:2,rng:5,pow:3,fx:'mark',fxTurns:2,desc:'Mark prey: +25% hit chance against it.'}]},
+ medic:{name:'Lantern Medic',icon:'🏮',col:'#5dd39e',hp:24,move:5,rng:2,atk:5,def:1,
+  passive:'Lantern Light: adjacent allies heal 2 HP each round.',
+  skills:[
+   {n:'Lantern Swing',i:'🏮',cd:0,rng:2,pow:5,desc:'A heavy brass lantern to the jaw.'},
+   {n:'Field Dressing',i:'✚',cd:1,rng:3,heal:11,ally:1,desc:'Restore 11 HP to an ally.'},
+   {n:'Second Wind',i:'🌬',cd:4,rng:3,heal:6,ally:1,fx:'haste',fxTurns:2,desc:'Heal 6 and Hasten an ally.'},
+   {n:'Smelling Salts',i:'🧂',cd:3,rng:2,heal:4,ally:1,cleanse:1,desc:'Heal 4 and cleanse all bad effects.'},
+   {n:'Beacon of Hope',i:'✨',cd:4,rng:0,self:1,heal:7,aoe:2,ally:1,fx:'regen',fxTurns:2,desc:'Heal all nearby allies + Regeneration.'}]},
+ powder:{name:'Powder Monkey',icon:'🧨',col:'#ff7a2f',hp:22,move:5,rng:3,atk:7,def:0,
+  passive:'Volatile: explodes for 6 splash damage when defeated.',
+  skills:[
+   {n:'Grenado',i:'💣',cd:0,rng:3,pow:7,desc:'A fizzing iron grenado.'},
+   {n:'Powder Keg Toss',i:'🛢',cd:3,rng:3,pow:9,aoe:1,push:1,desc:'Big splash, shoves survivors back.'},
+   {n:'Smoke Bomb',i:'🌫',cd:3,rng:2,pow:2,aoe:1,fx:'weaken',fxTurns:2,desc:'Choking smoke: Weakened enemies.'},
+   {n:'Fuse Runner',i:'🏃',cd:2,rng:0,self:1,fx:'haste',fxTurns:1,desc:'Hasten yourself: +2 movement.'},
+   {n:'Chain Reaction',i:'⛓',cd:4,rng:4,pow:12,aoe:2,fx:'burn',fxTurns:2,desc:'Huge blast radius, sets the deck ablaze.'}]},
+ netter:{name:'Net Fisher',icon:'🕸',col:'#d7ccc8',hp:28,move:4,rng:3,atk:6,def:2,
+  passive:'Sure Grip: your pushes/pulls move targets +1 tile.',
+  skills:[
+   {n:'Gaff Hook',i:'🪝',cd:0,rng:2,pow:6,desc:'A fisherman’s gaff, swung hard.'},
+   {n:'Cast Net',i:'🕸',cd:2,rng:3,pow:3,fx:'root',fxTurns:1,desc:'Net an enemy in place.'},
+   {n:'Haul Ashore',i:'🎣',cd:3,rng:4,pow:4,pull:2,desc:'Drag an enemy toward you.'},
+   {n:'Bait Bucket',i:'🪣',cd:3,rng:3,pow:3,aoe:1,fx:'poison',fxTurns:3,desc:'Rancid bait: poisoned area.'},
+   {n:'Tangle Rigging',i:'🪢',cd:4,rng:3,pow:5,aoe:1,fx:'slowed',fxTurns:2,desc:'Falling rigging slows a whole crew.'}]},
+ tidecaller:{name:'Tide Caller',icon:'🌊',col:'#7e57c2',hp:23,move:4,rng:3,atk:7,def:1,
+  passive:'Sea Legs: immune to flood damage and tide shoves.',
+  skills:[
+   {n:'Brine Bolt',i:'💦',cd:0,rng:3,pow:7,desc:'A lance of pressurised seawater.'},
+   {n:'Riptide',i:'🌀',cd:3,rng:3,pow:6,push:2,desc:'Shove an enemy 2 tiles — ideally overboard-aft.'},
+   {n:'Soaking Wave',i:'🌊',cd:2,rng:3,pow:5,aoe:1,fx:'soak',fxTurns:2,desc:'Drench an area: -2 defence.'},
+   {n:'Calm Waters',i:'🕊',cd:3,rng:0,self:1,fx:'regen',fxTurns:3,ally:1,aoe:1,desc:'Regeneration for you and nearby allies.'},
+   {n:'Call the Surge',i:'🐚',cd:4,rng:4,pow:10,aoe:1,push:1,fx:'stun',fxTurns:1,desc:'A deck-sweeping surge that stuns.'}]},
+};
+const CLASS_COUNT=Object.keys(CLASSES).length;                       // 6
+const SKILL_COUNT=Object.values(CLASSES).reduce((n,c)=>n+c.skills.length,0); // 30
+const ABILITY_TOTAL=SKILL_COUNT+CLASS_COUNT+EFFECT_COUNT;            // 48
+
+/* ---------------- terrain ----------------
+   . deck   C crate (cover, blocks)   H high platform (+1 range/dmg)
+   K powder keg (explodes)   M mast (blocks)   ~ bilge water (slow) */
+const TERRAIN={
+ '.':{name:'Deck',col:'#8a5a33'}, 'C':{name:'Crate cover',col:'#a9743f',block:1,cover:1},
+ 'H':{name:'High platform',col:'#c98f4e',high:1}, 'K':{name:'Powder keg',col:'#8a5a33',keg:1},
+ 'M':{name:'Mast',col:'#6d4423',block:1}, '~':{name:'Bilge water',col:'#1d5f7a',slow:1},
+ 'R':{name:'Rigging',col:'#7a5230',cover:1},
+};
+
+/* ---------------- 5 maps, a sinking campaign ---------------- */
+const MAPS=[
+ {name:'1 · The Listing Deck',tideEvery:2,objective:'Rout the boarders before the stern drowns.',
+  rows:['....C...C...','..H....K..H.','....M.......','..C....C..C.','....K....M..','..H....C..H.','....C...C...'],
+  foes:[['captain',10,3,'rusher','Rook'],['harpooner',11,1,'kiter','Vex'],['netter',10,5,'rusher','Moss'],['powder',11,4,'kiter','Fizz']]},
+ {name:'2 · Powder Hold',tideEvery:2,objective:'Mind the kegs — every blast shoves sailors aft.',
+  rows:['..K..C..K...','.C....M...C.','....K....K..','..H..C.C..H.','....K....K..','.C....M...C.','..K..C..K...'],
+  foes:[['powder',10,2,'kiter','Fizz'],['captain',9,3,'rusher','Rook'],['medic',11,3,'guardian','Sister Pyre'],['harpooner',10,5,'kiter','Vex'],['netter',9,1,'rusher','Moss']]},
+ {name:'3 · The Rigging',tideEvery:2,objective:'Fight for the high platforms; the tide is patient.',
+  rows:['.R..H...H.R.','....C.M.C...','..H.......H.','....K...K...','..H.......H.','....C.M.C...','.R..H...H.R.'],
+  foes:[['harpooner',10,0,'kiter','Vex'],['harpooner',10,6,'kiter','Ilya'],['captain',9,3,'rusher','Rook'],['tidecaller',11,3,'guardian','Mother Brine'],['netter',9,5,'rusher','Moss']]},
+ {name:'4 · Bilge & Brine',tideEvery:1,objective:'The flood rises EVERY round now. Keep moving bow-ward!',
+  rows:['....~~..C...','..C.~~....H.','....~~.M....','..H.~~...K..','....~~.M....','..C.~~....H.','....~~..C...'],
+  foes:[['tidecaller',10,3,'guardian','Mother Brine'],['netter',9,1,'rusher','Moss'],['powder',10,5,'kiter','Fizz'],['captain',11,2,'rusher','Rook'],['medic',11,4,'guardian','Sister Pyre'],['harpooner',10,0,'kiter','Vex']]},
+ {name:'5 · The Bow Last Stand',tideEvery:1,objective:'The last dry planks. Take the bow or feed the deep.',
+  rows:['...C..H..C..','..H...M...H.','....K...K...','..C...H...C.','....K...K...','..H...M...H.','...C..H..C..'],
+  foes:[['captain',10,3,'rusher','Admiral Rook'],['tidecaller',11,1,'guardian','Mother Brine'],['powder',11,5,'kiter','Fizz'],['harpooner',10,0,'kiter','Vex'],['medic',11,3,'guardian','Sister Pyre'],['netter',9,6,'rusher','Moss']]},
+];
+const CREW=[['captain',2,3,'You · Captain'],['harpooner',1,1,'Pell'],['medic',1,5,'Wren'],
+            ['powder',2,1,'Sparrow'],['netter',2,5,'Old Tam'],['tidecaller',1,3,'Sef']];
+
+
+/* ---------------- game state ---------------- */
+let G=null, screen='title', mapIdx=0, hover=null, cursor={x:2,y:3}, floaters=[], shake=0;
+const tileX=x=>BX+x*TW, tileY=y=>BY+y*TH;
+function mkUnit(cls,x,y,side,name,behavior){
+  const c=CLASSES[cls];
+  return {cls,x,y,side,name,behavior:behavior||'rusher',hp:c.hp,maxhp:c.hp,
+    moved:false,acted:false,cds:c.skills.map(()=>0),fx:{},flash:0,dead:false,
+    init:c.move*2+c.rng+ (side==='crew'?3:0)};
+}
+function newBattle(idx){
+  const m=MAPS[idx]; mapIdx=idx;
+  G={map:m,round:1,flood:0,phase:'crew',sel:null,skill:-1,log:[],over:null,busy:false,
+     terrain:m.rows.map(r=>r.split('')),units:[]};
+  for(const [cls,x,y,name] of CREW) G.units.push(mkUnit(cls,x,y,'crew',name));
+  for(const [cls,x,y,beh,name] of m.foes) G.units.push(mkUnit(cls,x,y,'foe',name,beh));
+  log('⚓ '+m.name+' — '+m.objective);
+  log('🌊 Tide clock: flood claims a column every '+m.tideEvery+' round(s). Advance or drown!');
+  screen='battle';
+}
+function log(s){ if(G){G.log.unshift(s); G.log=G.log.slice(0,5);} }
+const alive=u=>u&&!u.dead&&u.hp>0;
+const unitAt=(x,y)=>G.units.find(u=>alive(u)&&u.x===x&&u.y===y);
+const terr=(x,y)=>(x<0||y<0||x>=COLS||y>=ROWS)?null:TERRAIN[G.terrain[y][x]];
+const blocked=(x,y)=>{const t=terr(x,y);return !t||!!t.block;};
+function stat(u,k){ // atk/def/move with status + passive modifiers
+  let v=CLASSES[u.cls][k];
+  for(const f in u.fx){const e=EFFECTS[f]; if(e[k])v+=e[k];}
+  if(k==='atk') for(const a of G.units)
+    if(alive(a)&&a.side===u.side&&a.cls==='captain'&&a!==u&&dist(a,u)===1)v+=2; // Rally Aura
+  return Math.max(k==='move'?0:0,v);
+}
+function effRange(u,base){ return base + ((terr(u.x,u.y)||{}).high?1:0); }
+
+/* BFS movement with terrain costs (bilge water costs 2, flood costs 2) */
+function moveTiles(u){
+  const max=stat(u,'move'), seen=new Map([[key(u.x,u.y),0]]), q=[[u.x,u.y,0]];
+  while(q.length){const [x,y,c]=q.shift();
+    for(const [dx,dy] of [[1,0],[-1,0],[0,1],[0,-1]]){
+      const nx=x+dx,ny=y+dy; if(nx<0||ny<0||nx>=COLS||ny>=ROWS||blocked(nx,ny))continue;
+      const occ=unitAt(nx,ny); if(occ&&occ!==u)continue;
+      let cost=1; const t=terr(nx,ny); if(t.slow)cost=2; if(nx<G.flood)cost=2;
+      const nc=c+cost, k=key(nx,ny);
+      if(nc<=max&&(!seen.has(k)||nc<seen.get(k))){seen.set(k,nc);q.push([nx,ny,nc]);}}}
+  seen.delete(key(u.x,u.y)); return seen;
+}
+function hitChance(att,def){
+  let h=90; const d=dist(att,def);
+  if(att.cls==='harpooner'&&d>2)h+=15;                       // Deadeye
+  if(def.fx.mark)h+=25;
+  for(const [dx,dy] of [[1,0],[-1,0],[0,1],[0,-1]]){        // crate / rigging cover
+    const t=terr(def.x+dx,def.y+dy); if(t&&t.cover){h-=20;break;}}
+  if((terr(att.x,att.y)||{}).high)h+=10;
+  if(def.x<G.flood)h-=10;                                    // splashing target
+  return clamp(h,35,100);
+}
+function forecast(att,def,pow){
+  const dmg=Math.max(1,pow+stat(att,'atk')-CLASSES[att.cls].atk-stat(def,'def')
+    +((terr(att.x,att.y)||{}).high?1:0));
+  return {dmg,hit:hitChance(att,def)};
+}
+function addFx(u,f,turns){ if(alive(u)&&EFFECTS[f]){u.fx[f]=Math.max(u.fx[f]||0,turns||2);} }
+function floater(x,y,text,col){floaters.push({x:tileX(x)+TW/2,y:tileY(y)+8,text,col:col||'#fff',t:0});}
+function damage(u,amount,src){
+  if(!alive(u))return;
+  if(u.fx.shield){const ab=Math.min(8,amount);amount-=ab;delete u.fx.shield;
+    floater(u.x,u.y,'🛡-'+ab,'#90caf9'); if(amount<=0)return;}
+  u.hp-=amount;u.flash=1;floater(u.x,u.y,'-'+amount,'#ff8a80');
+  if(u.hp<=0){u.hp=0;u.dead=true;log('💀 '+u.name+' ('+CLASSES[u.cls].name+') is down!');
+    if(u.cls==='powder'){ // Volatile passive
+      for(const o of G.units) if(alive(o)&&o!==u&&dist(o,u)<=1){log('🧨 '+u.name+' explodes!');damage(o,6,u);}}
+    checkEnd();}
+}
+function heal(u,amount){ if(!alive(u))return; const n=Math.min(amount,u.maxhp-u.hp);
+  u.hp+=n; if(n>0)floater(u.x,u.y,'+'+n+' HP','#5dd39e'); }
+function shove(u,fromX,fromY,tiles,pull){
+  let n=tiles; // direction away from (or toward) the source tile
+  while(n-->0){ const dx=Math.sign(u.x-fromX),dy=Math.sign(u.y-fromY);
+    const sx=pull?-dx:dx, sy=pull?-dy:dy;
+    if(sx===0&&sy===0)break;
+    const nx=u.x+sx,ny=u.y+sy;
+    if(nx<0||ny<0||nx>=COLS||ny>=ROWS||blocked(nx,ny)||unitAt(nx,ny))break;
+    u.x=nx;u.y=ny; }
+  if(u.x<G.flood&&u.cls!=='tidecaller')floater(u.x,u.y,'🌊 IN THE FLOOD!','#4fc3f7');
+}
+function explodeKeg(x,y){
+  G.terrain[y][x]='.'; shake=6; log('🛢💥 A powder keg detonates!');
+  for(const o of [...G.units]) if(alive(o)&&Math.abs(o.x-x)<=1&&Math.abs(o.y-y)<=1){
+    damage(o,8,null); if(alive(o))shove(o,x,y,1,false);}
+}
+/* Resolve one skill (or basic attack = skills[0]-like) from att onto tile tx,ty */
+function useSkill(att,sk,tx,ty){
+  const targets=[];
+  if(sk.self){ targets.push(att);
+    if(sk.aoe)for(const o of G.units)if(alive(o)&&o!==att&&dist(o,att)<=sk.aoe
+      &&(sk.ally?o.side===att.side:o.side!==att.side))targets.push(o);
+  }else{
+    const c=unitAt(tx,ty);
+    if(sk.aoe){ for(const o of G.units)if(alive(o)&&Math.abs(o.x-tx)<=sk.aoe&&Math.abs(o.y-ty)<=sk.aoe
+        &&(sk.ally?o.side===att.side:o.side!==att.side))targets.push(o); }
+    else if(c)targets.push(c);
+  }
+  let anyHit=false;
+  for(const t of targets){
+    if(sk.heal){heal(t,sk.heal);}
+    if(sk.cleanse){for(const f of ['burn','poison','soak','weaken','root','stun','slowed','mark'])delete t.fx[f];
+      floater(t.x,t.y,'✨ cleansed','#fff');}
+    if(sk.pow){
+      const f=forecast(att,t,sk.pow);
+      if(rnd()*100<f.hit){anyHit=true;damage(t,f.dmg,att);
+        if(alive(t)&&(sk.push||sk.pull)){
+          let n=(sk.push||sk.pull)+(att.cls==='netter'?1:0); // Sure Grip
+          shove(t,att.x,att.y,n,!!sk.pull);}
+      }else floater(t.x,t.y,'MISS','#cfd8dc');
+    }
+    if(sk.fx&&alive(t)&&(sk.heal||sk.self||sk.ally||anyHit||!sk.pow))addFx(t,sk.fx,sk.fxTurns);
+  }
+  const kt=terr(tx,ty); if(kt&&kt.keg&&sk.pow)explodeKeg(tx,ty);
+  log(CLASSES[att.cls].icon+' '+att.name+': '+sk.n+(targets.length?' → '+targets.map(t=>t.name).join(', '):''));
+  att.acted=true;
+}
+function checkEnd(){
+  if(!G||G.over)return;
+  if(!G.units.some(u=>alive(u)&&u.side==='foe')){
+    G.over = mapIdx>=MAPS.length-1 ? 'campaign' : 'victory'; screen='end';
+  }else if(!G.units.some(u=>alive(u)&&u.side==='crew')){ G.over='defeat'; screen='end'; }
+}
+
+/* ---------------- tide clock + round flow ---------------- */
+function tideRises(){
+  if(G.round%G.map.tideEvery!==0)return;
+  G.flood=Math.min(COLS-3,G.flood+1); shake=4;
+  log('🌊 THE TIDE RISES! Flood now covers '+G.flood+' column(s) of deck.');
+  for(const u of [...G.units]) if(alive(u)&&u.x<G.flood&&u.cls!=='tidecaller'){
+    damage(u,4,null); floater(u.x,u.y,'🌊 -4','#4fc3f7');
+    if(alive(u))shove(u,-1,u.y,1,false); // current shoves you bow-ward
+  }
+}
+function roundStartTicks(){
+  for(const u of G.units){ if(!alive(u))continue;
+    for(const f of Object.keys(u.fx)){const e=EFFECTS[f];
+      if(e.tick){ if(e.tick<0)damage(u,-e.tick,null); else heal(u,e.tick); }
+      if(--u.fx[f]<=0)delete u.fx[f]; }
+    u.cds=u.cds.map(c=>Math.max(0,c-1)); u.moved=false; u.acted=false;
+    if(u.fx.stun){u.acted=true;u.moved=true;log('✦ '+u.name+' is stunned and loses the round!');}
+  }
+  for(const u of G.units) if(alive(u)&&u.cls==='medic') // Lantern Light passive
+    for(const a of G.units) if(alive(a)&&a.side===u.side&&a!==u&&dist(a,u)===1)heal(a,2);
+}
+function endCrewPhase(){
+  if(G.phase!=='crew'||G.over)return;
+  G.phase='foe';G.sel=null;G.skill=-1;log('☠ Enemy phase — the boarders move…');
+  setTimeout(enemyPhase,450);
+}
+function enemyPhase(){
+  const foes=G.units.filter(u=>alive(u)&&u.side==='foe');
+  let i=0;
+  const step=()=>{
+    if(G.over)return;
+    if(i>=foes.length){ // round ends: tide, ticks, back to crew
+      tideRises(); if(G.over)return;
+      G.round++; G.phase='crew'; roundStartTicks();
+      log('— Round '+G.round+' · your move, Captain. Flood: '+G.flood+' col —');
+      checkEnd(); return;
+    }
+    const u=foes[i++]; if(alive(u)&&!u.fx.stun)aiAct(u);
+    setTimeout(step,420);
+  }; step();
+}
+/* ---------------- enemy AI: 3 behaviours ---------------- */
+function aiAct(u){
+  const crew=G.units.filter(o=>alive(o)&&o.side==='crew');
+  if(!crew.length)return;
+  const c=CLASSES[u.cls];
+  // Guardian: heal a hurt ally first, else hold near allies
+  if(u.behavior==='guardian'){
+    const healSk=c.skills.findIndex(s=>s.heal&&s.ally&&!s.self);
+    const hurt=G.units.filter(o=>alive(o)&&o.side==='foe'&&o.hp<o.maxhp*0.6)
+      .sort((a,b)=>a.hp/a.maxhp-b.hp/b.maxhp)[0];
+    if(hurt&&healSk>0&&u.cds[healSk]===0&&dist(u,hurt)<=c.skills[healSk].rng){
+      u.cds[healSk]=c.skills[healSk].cd;useSkill(u,c.skills[healSk],hurt.x,hurt.y);return;}
+  }
+  // pick target: Rusher = nearest, Kiter = weakest in reach, Guardian = nearest to its flock
+  let target;
+  if(u.behavior==='kiter')target=[...crew].sort((a,b)=>a.hp-b.hp)[0];
+  else target=[...crew].sort((a,b)=>dist(u,a)-dist(u,b))[0];
+  const wantRange=u.behavior==='kiter'?Math.max(2,c.rng-1):c.rng;
+  const tiles=moveTiles(u); let best=null,bestScore=1e9;
+  const consider=(x,y)=>{
+    const d=Math.abs(x-target.x)+Math.abs(y-target.y);
+    let s=Math.abs(d-wantRange)*10 + (x<G.flood?50:0) - ((terr(x,y)||{}).high?3:0);
+    if(u.behavior==='guardian'){const near=G.units.filter(o=>alive(o)&&o.side==='foe'&&o!==u)
+      .reduce((m,o)=>Math.min(m,Math.abs(x-o.x)+Math.abs(y-o.y)),9); s+=near*2;}
+    if(s<bestScore){bestScore=s;best={x,y};}
+  };
+  consider(u.x,u.y); for(const k of tiles.keys()){const [x,y]=k.split(',').map(Number);consider(x,y);}
+  if(best&&(best.x!==u.x||best.y!==u.y)){u.x=best.x;u.y=best.y;u.moved=true;}
+  // attack: prefer a ready damage skill, else basic
+  const inR=crew.filter(o=>dist(u,o)<=effRange(u,c.rng));
+  if(inR.length){
+    const t=inR.sort((a,b)=>a.hp-b.hp)[0];
+    let si=0; for(let i=c.skills.length-1;i>0;i--){const s=c.skills[i];
+      if(s.pow&&!s.self&&u.cds[i]===0&&dist(u,t)<=effRange(u,s.rng)){si=i;break;}}
+    u.cds[si]=c.skills[si].cd; useSkill(u,c.skills[si],t.x,t.y);
+  } else u.acted=true;
+}
+
+/* ---------------- rendering ---------------- */
+let buttons=[];
+function rr(x,y,w,h,r){ctx.beginPath();ctx.roundRect(x,y,w,h,r);}
+function text(s,x,y,size,col,align,bold){ctx.fillStyle=col||'#fff';
+  ctx.font=(bold?'bold ':'')+size+'px Georgia,serif';ctx.textAlign=align||'left';
+  ctx.textBaseline='middle';ctx.fillText(s,x,y);}
+/* shrink-to-fit single line, so long skill descriptions never spill the panel */
+function fitText(s,x,y,size,col,maxW){let n=size;
+  ctx.font=n+'px Georgia,serif';
+  while(ctx.measureText(s).width>maxW&&n>8){n-=.5;ctx.font=n+'px Georgia,serif';}
+  text(s,x,y,n,col,'left');}
+function drawSea(t){
+  const g=ctx.createLinearGradient(0,0,0,H);
+  g.addColorStop(0,'#0d2f4d');g.addColorStop(.55,'#0a4a6b');g.addColorStop(1,'#06283f');
+  ctx.fillStyle=g;ctx.fillRect(0,0,W,H);
+  ctx.strokeStyle='rgba(140,220,255,.18)';ctx.lineWidth=2;
+  for(let i=0;i<26;i++){const y=18+i*19,x=((i*173+t*0.02*(1+i%3))%1400)-60;
+    ctx.beginPath();ctx.arc(x,y,16,Math.PI*1.08,Math.PI*1.72);ctx.stroke();}
+  // distant sails
+  ctx.fillStyle='rgba(255,255,255,.10)';
+  for(const [x,y,s] of [[1130,26,1],[70,20,.7],[980,14,.55]]){
+    ctx.beginPath();ctx.moveTo(x,y);ctx.lineTo(x,y+34*s);ctx.lineTo(x+26*s,y+34*s);ctx.closePath();ctx.fill();}
+}
+function drawTile(x,y,t){
+  const px=tileX(x),py=tileY(y),kind=G.terrain[y][x];
+  ctx.fillStyle=(x+y)%2?'#96683c':'#8a5a33';ctx.fillRect(px,py,TW,TH);
+  ctx.strokeStyle='rgba(60,35,15,.55)';ctx.lineWidth=1;
+  ctx.beginPath();ctx.moveTo(px,py+TH/3);ctx.lineTo(px+TW,py+TH/3);
+  ctx.moveTo(px,py+2*TH/3);ctx.lineTo(px+TW,py+2*TH/3);ctx.stroke();
+  ctx.strokeStyle='rgba(40,22,8,.8)';ctx.strokeRect(px+.5,py+.5,TW-1,TH-1);
+  if(kind==='~'){ctx.fillStyle='rgba(29,120,160,.75)';ctx.fillRect(px+2,py+2,TW-4,TH-4);
+    text('≈',px+TW/2,py+TH/2,22,'rgba(200,240,255,.8)','center');}
+  if(kind==='H'){ctx.fillStyle='#c98f4e';ctx.fillRect(px+5,py+5,TW-10,TH-14);
+    ctx.strokeStyle='#7a4d20';ctx.strokeRect(px+5,py+5,TW-10,TH-14);
+    ctx.beginPath();for(let i=1;i<4;i++){ctx.moveTo(px+5+i*(TW-10)/4,py+5);
+      ctx.lineTo(px+5+i*(TW-10)/4,py+TH-9);}ctx.stroke();
+    text('▲ HIGH',px+TW/2,py+TH-6,9,'#ffe0b2','center',1);}
+  if(kind==='C'){ctx.fillStyle='#b07c44';ctx.fillRect(px+12,py+8,TW-24,TH-16);
+    ctx.strokeStyle='#6d4423';ctx.lineWidth=3;ctx.strokeRect(px+12,py+8,TW-24,TH-16);
+    ctx.beginPath();ctx.moveTo(px+12,py+8);ctx.lineTo(px+TW-12,py+TH-8);
+    ctx.moveTo(px+TW-12,py+8);ctx.lineTo(px+12,py+TH-8);ctx.stroke();
+    text('COVER',px+TW/2,py+TH-5,8,'#ffecb3','center',1);}
+  if(kind==='K'){ctx.fillStyle='#7a3b1e';rr(px+20,py+6,TW-40,TH-12,9);ctx.fill();
+    ctx.fillStyle='#c62828';ctx.fillRect(px+20,py+16,TW-40,6);ctx.fillRect(px+20,py+TH-22,TW-40,6);
+    text('💥',px+TW/2,py+TH/2,17,'#fff','center');}
+  if(kind==='M'){ctx.fillStyle='#5d3a1a';ctx.fillRect(px+TW/2-5,py-34,10,TH+34);
+    ctx.fillStyle='rgba(245,240,225,.92)';ctx.beginPath();
+    ctx.moveTo(px+TW/2+6,py-32);ctx.lineTo(px+TW/2+6,py+8);ctx.lineTo(px+TW-2,py+8);
+    ctx.closePath();ctx.fill();text('MAST',px+TW/2,py+TH-5,8,'#d7ccc8','center',1);}
+  if(kind==='R'){ctx.strokeStyle='rgba(230,215,190,.75)';ctx.lineWidth=2;
+    for(let i=-2;i<3;i++){ctx.beginPath();ctx.moveTo(px+i*16,py+TH);ctx.lineTo(px+i*16+26,py);ctx.stroke();}
+    text('COVER',px+TW/2,py+TH-5,8,'#ffecb3','center',1);}
+  // floodwater + next-tide warning column
+  if(x<G.flood){ctx.fillStyle='rgba(20,110,180,.62)';ctx.fillRect(px,py,TW,TH);
+    ctx.strokeStyle='rgba(180,235,255,.9)';ctx.lineWidth=2;ctx.beginPath();
+    for(let i=0;i<=TW;i+=6){const wy=py+9+Math.sin(t/280+x*2+i/9)*3;
+      i===0?ctx.moveTo(px+i,wy):ctx.lineTo(px+i,wy);}ctx.stroke();
+    text('🌊',px+TW/2,py+TH-11,13,'#fff','center');}
+  else if(x===G.flood){ctx.fillStyle='rgba(255,180,0,.16)';ctx.fillRect(px,py,TW,TH);
+    ctx.strokeStyle='rgba(255,190,0,.85)';ctx.setLineDash([6,5]);ctx.lineWidth=2;
+    ctx.strokeRect(px+2,py+2,TW-4,TH-4);ctx.setLineDash([]);}
+}
+function drawUnit(u,t){
+  const c=CLASSES[u.cls],cx=tileX(u.x)+TW/2,cy=tileY(u.y)+TH/2+7;
+  const dim=u.side==='crew'&&u.acted&&G.phase==='crew';
+  ctx.save(); if(dim)ctx.globalAlpha=.45;
+  ctx.fillStyle='rgba(0,0,0,.35)';ctx.beginPath();ctx.ellipse(cx,cy+17,19,6,0,0,7);ctx.fill();
+  // cloak / body
+  ctx.fillStyle=c.col;ctx.beginPath();ctx.moveTo(cx-15,cy+17);ctx.lineTo(cx-9,cy-8);
+  ctx.lineTo(cx+9,cy-8);ctx.lineTo(cx+15,cy+17);ctx.closePath();ctx.fill();
+  ctx.strokeStyle=u.side==='crew'?'#ffd54f':'#ff5252';ctx.lineWidth=2.5;ctx.stroke();
+  // head + class hat (crew: navy tricorn, foe: blood-red bandana)
+  ctx.fillStyle=u.flash>0?'#ff8a80':'#f2c79b';ctx.beginPath();ctx.arc(cx,cy-15,10,0,7);ctx.fill();
+  ctx.fillStyle='#263238';ctx.beginPath();
+  ctx.arc(cx-3.5,cy-15,1.6,0,7);ctx.arc(cx+3.5,cy-15,1.6,0,7);ctx.fill();
+  ctx.fillStyle=u.side==='crew'?'#20344d':'#b71c1c';
+  ctx.beginPath();ctx.ellipse(cx,cy-21,14,6,0,Math.PI,0);ctx.fill();
+  ctx.fillRect(cx-14,cy-22,28,3.5);
+  text(c.icon,cx,cy+6,16,'#fff','center');
+  ctx.restore();
+  if(G.sel===u){ctx.strokeStyle='#ffe082';ctx.lineWidth=3;
+    ctx.beginPath();ctx.arc(cx,cy+2,24+Math.sin(t/160)*2,0,7);ctx.stroke();}
+  // HP bar + numbers
+  const bw=46,bx=cx-bw/2,by=tileY(u.y)+2;
+  ctx.fillStyle='rgba(0,0,0,.65)';ctx.fillRect(bx-1,by-1,bw+2,9);
+  ctx.fillStyle=u.hp/u.maxhp>.45?'#66bb6a':u.hp/u.maxhp>.22?'#ffa726':'#ef5350';
+  ctx.fillRect(bx,by,bw*clamp(u.hp/u.maxhp,0,1),7);
+  text(u.hp+'/'+u.maxhp,cx,by+3.5,8,'#fff','center',1);
+  const fx=Object.keys(u.fx);
+  if(fx.length)text(fx.map(f=>EFFECTS[f].icon).join(''),cx,tileY(u.y)+TH-6,11,'#fff','center');
+  if(dim)text('✓',cx+18,cy-16,15,'#a5d6a7','center',1);
+}
+function turnOrder(){
+  return [...G.units].filter(alive).sort((a,b)=>b.init-a.init);
+}
+function drawTopBar(){
+  ctx.fillStyle='rgba(4,20,36,.92)';ctx.fillRect(0,0,W,58);
+  ctx.fillStyle='#f4c542';ctx.fillRect(0,58,W,3);
+  text('⚓ TIDEBOUND',12,17,15,'#ffd54f','left',1);
+  text('TACTICS 🌊',12,40,15,'#fff','left',1);
+  text('TURN ORDER ▸',168,17,10,'#90caf9','left',1);
+  const order=turnOrder(),cw=Math.min(82,(W-180)/Math.max(1,order.length));
+  order.forEach((u,i)=>{const x=168+i*cw,c=CLASSES[u.cls];
+    const active=G.sel===u||(G.phase==='foe'&&u.side==='foe'&&!u.acted);
+    ctx.fillStyle=active?'#f4c542':u.acted?'rgba(255,255,255,.10)':'rgba(255,255,255,.20)';
+    rr(x,26,cw-5,28,6);ctx.fill();
+    ctx.fillStyle=c.col;ctx.beginPath();ctx.arc(x+13,40,10,0,7);ctx.fill();
+    text(c.icon,x+13,41,12,'#fff','center');
+    text(u.name.replace('You · ',''),x+26,34,9.5,active?'#263238':'#fff','left',1);
+    text('HP '+u.hp,x+26,47,9,active?'#37474f':u.side==='crew'?'#a5d6a7':'#ef9a9a','left',1);
+    ctx.fillStyle=u.side==='crew'?'#ffd54f':'#ff5252';ctx.fillRect(x,26,cw-5,3);});
+}
+function selSkill(){ return G.sel&&G.skill>=0?CLASSES[G.sel.cls].skills[G.skill]:null; }
+function drawBoard(t){
+  // hull
+  ctx.fillStyle='#4e2f16';rr(BX-8,BY-8,COLS*TW+16,ROWS*TH+16,14);ctx.fill();
+  ctx.fillStyle='#6d4423';rr(BX-4,BY-4,COLS*TW+8,ROWS*TH+8,10);ctx.fill();
+  for(let y=0;y<ROWS;y++)for(let x=0;x<COLS;x++)drawTile(x,y,t);
+  const u=G.sel;
+  if(u&&G.phase==='crew'&&alive(u)){
+    const sk=selSkill(),rng=effRange(u,sk?sk.rng:CLASSES[u.cls].rng);
+    if(!u.acted&&rng>0){ // attack / skill range diamond (under movement)
+      for(let y=0;y<ROWS;y++)for(let x=0;x<COLS;x++){
+        if(Math.abs(x-u.x)+Math.abs(y-u.y)<=rng&&!(x===u.x&&y===u.y)){
+          ctx.fillStyle=sk?'rgba(186,104,200,.42)':'rgba(244,67,54,.40)';
+          ctx.fillRect(tileX(x)+3,tileY(y)+3,TW-6,TH-6);
+          ctx.strokeStyle=sk?'rgba(225,190,231,.85)':'rgba(255,138,128,.9)';ctx.lineWidth=1.5;
+          ctx.strokeRect(tileX(x)+3,tileY(y)+3,TW-6,TH-6);}}}
+    if(!u.moved&&!u.fx.root){ // movement range, drawn on top in clear blue
+      for(const k of moveTiles(u).keys()){const [x,y]=k.split(',').map(Number);
+        ctx.fillStyle='rgba(13,130,255,.62)';ctx.fillRect(tileX(x)+2,tileY(y)+2,TW-4,TH-4);
+        ctx.strokeStyle='#e3f2fd';ctx.lineWidth=2;
+        ctx.strokeRect(tileX(x)+2,tileY(y)+2,TW-4,TH-4);
+        ctx.fillStyle='#fff';
+        ctx.beginPath();ctx.arc(tileX(x)+TW/2,tileY(y)+TH/2,3.5,0,7);ctx.fill();}}
+    if(!u.acted&&rng>0)
+      for(const o of G.units)if(alive(o)&&o.side!==u.side&&dist(u,o)<=rng&&!(sk&&sk.ally)){
+        ctx.strokeStyle='#ff1744';ctx.lineWidth=3.5;
+        ctx.strokeRect(tileX(o.x)+3,tileY(o.y)+3,TW-6,TH-6);
+        text('🎯',tileX(o.x)+TW-11,tileY(o.y)+11,13,'#fff','center');}
+  }
+  if(hover&&hover.x>=0){ctx.strokeStyle='#fff';ctx.lineWidth=2;
+    ctx.strokeRect(tileX(hover.x)+1,tileY(hover.y)+1,TW-2,TH-2);}
+  ctx.strokeStyle='rgba(255,213,79,.85)';ctx.setLineDash([4,4]);ctx.lineWidth=2;
+  ctx.strokeRect(tileX(cursor.x)+4,tileY(cursor.y)+4,TW-8,TH-8);ctx.setLineDash([]);
+  for(const un of G.units)if(alive(un))drawUnit(un,t);
+  // flood label
+  if(G.flood>0){ctx.save();ctx.translate(BX+G.flood*TW-8,BY+ROWS*TH/2);ctx.rotate(-Math.PI/2);
+    text('🌊🌊 FLOODWATER — 4 DMG / ROUND 🌊🌊',0,0,13,'#e1f5fe','center',1);ctx.restore();}
+  text('BOW (dry) ▶',BX+COLS*TW-2,BY+ROWS*TH+22,11,'#ffd54f','right',1);
+}
+function drawPanel(t){
+  const px=842,pw=W-px-12; buttons=[];
+  ctx.fillStyle='rgba(4,20,36,.94)';rr(px,64,pw,378,10);ctx.fill();
+  ctx.strokeStyle='#f4c542';ctx.lineWidth=2;rr(px,64,pw,378,10);ctx.stroke();
+  text(G.map.name,px+14,84,19,'#ffd54f','left',1);
+  text('ROUND '+G.round+'   ·   '+(G.phase==='crew'?'YOUR MOVE':'ENEMY PHASE'),
+    px+pw-14,84,14,G.phase==='crew'?'#a5d6a7':'#ef9a9a','right',1);
+  // tide clock pips
+  text('🌊 TIDE CLOCK',px+14,108,12,'#90caf9','left',1);
+  for(let i=0;i<COLS;i++){ctx.fillStyle=i<G.flood?'#2196f3':i===G.flood?'#ffb300':'rgba(255,255,255,.18)';
+    rr(px+118+i*24,100,20,15,3);ctx.fill();}
+  text('flood '+G.flood+'/'+COLS+' cols · rises every '+G.map.tideEvery+' round(s) · next column = amber',
+    px+14,128,11,'#cfd8dc','left');
+  const u=G.sel;
+  if(u&&alive(u)){const c=CLASSES[u.cls];
+    ctx.fillStyle=c.col;ctx.beginPath();ctx.arc(px+34,158,19,0,7);ctx.fill();
+    text(c.icon,px+34,159,20,'#fff','center');
+    text(u.name+' — '+c.name,px+62,150,17,'#fff','left',1);
+    text('HP '+u.hp+'/'+u.maxhp+'  ·  ATK '+stat(u,'atk')+'  ·  DEF '+stat(u,'def')+
+      '  ·  MOVE '+stat(u,'move')+'  ·  RANGE '+effRange(u,c.rng),px+62,170,13,'#ffe082','left',1);
+    text('Passive: '+c.passive,px+14,190,11.5,'#b0bec5','left');
+    const fx=Object.keys(u.fx);
+    if(fx.length)text(fx.map(f=>EFFECTS[f].icon+' '+EFFECTS[f].name+'('+u.fx[f]+')').join('  '),
+      px+14,206,11,'#ffcc80','left');
+    // skill buttons 1-5
+    c.skills.forEach((sk,i)=>{const y=218+i*37,cd=u.cds[i],off=cd>0||u.acted;
+      const on=G.skill===i;
+      ctx.fillStyle=on?'#7e57c2':off?'rgba(255,255,255,.08)':'rgba(255,255,255,.16)';
+      rr(px+12,y,pw-24,33,7);ctx.fill();
+      ctx.strokeStyle=on?'#d1c4e9':'rgba(255,255,255,.25)';ctx.stroke();
+      text((i+1)+' '+sk.i+' '+sk.n,px+22,y+16,14,off?'#78909c':'#fff','left',1);
+      text(sk.self?'SELF':sk.ally?'ALLY RNG '+sk.rng:'RNG '+sk.rng+
+        (sk.pow?' · DMG '+sk.pow:'')+(sk.heal?' · HEAL '+sk.heal:'')+
+        (sk.aoe?' · AoE '+sk.aoe:''),px+pw-22,y+16,11.5,off?'#78909c':'#ffe082','right',1);
+      if(cd>0)text('⏳ '+cd+' round(s)',px+pw-22,y+16,12,'#ef9a9a','right',1);
+      buttons.push({x:px+12,y,w:pw-24,h:33,act:'skill',i});});
+    const sk=selSkill();
+    fitText(sk?('▸ '+sk.n+': '+sk.desc):'Blue = move · Red = attack range · click a foe to strike, or pick a skill (keys 1–5).',
+      px+14,410,11.5,'#d1c4e9',pw-28);
+  }else{
+    text('Select a crew member (gold ring) to move & fight.',px+14,156,14,'#fff','left',1);
+    text(CLASS_COUNT+' classes · '+MAPS.length+' maps · '+ABILITY_TOTAL+
+      ' abilities/passives/effects · 3 AI behaviours',px+14,180,12.5,'#ffe082','left',1);
+    G.units.filter(o=>alive(o)&&o.side==='crew').forEach((o,i)=>{
+      text(CLASSES[o.cls].icon+' '+o.name+' — '+CLASSES[o.cls].name+'  HP '+o.hp+'/'+o.maxhp+
+        (o.acted?'  ✓ done':''),px+14,208+i*22,13,o.acted?'#78909c':'#e0f2f1','left');});
+  }
+  // forecast / hover info
+  const hov=hover?unitAt(hover.x,hover.y):null;
+  if(u&&hov&&hov.side!==u.side&&!u.acted){
+    const sk=selSkill()||CLASSES[u.cls].skills[0],f=forecast(u,hov,sk.pow||0);
+    ctx.fillStyle='rgba(183,28,28,.85)';rr(px+12,420,pw-24,20,5);ctx.fill();
+    text('🎯 '+sk.n+' vs '+hov.name+': '+f.hit+'% hit · '+f.dmg+' dmg'+
+      (hov.hp<=f.dmg?' · LETHAL!':''),px+pw/2,430,13,'#fff','center',1);
+  }
+  // end turn + log strip
+  const ey=448;
+  ctx.fillStyle=G.phase==='crew'?'#2e7d32':'#37474f';rr(px,ey,pw,28,8);ctx.fill();
+  text(G.phase==='crew'?'⏭  END TURN  (E)':'☠  ENEMY PHASE…',px+pw/2,ey+14,16,'#fff','center',1);
+  buttons.push({x:px,y:ey,w:pw,h:28,act:'end'});
+  ctx.fillStyle='rgba(0,0,0,.55)';rr(14,448,700,28,8);ctx.fill();
+  fitText(G.log[0]||'',24,462,13,'#e0f2f1',680);
+}
+
+function drawTitle(t){
+  buttons=[];
+  text('⚓ TIDEBOUND TACTICS 🌊',W/2,66,54,'#ffd54f','center',1);
+  text('Turn-based tactics on a sinking ship — the flood rises every round. Advance, or drown.',
+    W/2,104,19,'#e1f5fe','center');
+  const stats=[[CLASS_COUNT,'UNIT CLASSES'],[MAPS.length,'DECK MAPS'],
+    [ABILITY_TOTAL,'ABILITIES · PASSIVES · EFFECTS'],[3,'ENEMY AI BEHAVIOURS']];
+  stats.forEach(([n,label],i)=>{const x=190+i*230;
+    ctx.fillStyle='rgba(4,20,36,.85)';rr(x,128,210,74,12);ctx.fill();
+    ctx.strokeStyle='#f4c542';ctx.lineWidth=2;rr(x,128,210,74,12);ctx.stroke();
+    text(String(n),x+105,156,36,'#ffd54f','center',1);
+    text(label,x+105,188,11.5,'#cfd8dc','center',1);});
+  text('Captain ⚓ · Harpooner 🎯 · Lantern Medic 🏮 · Powder Monkey 🧨 · Net Fisher 🕸 · Tide Caller 🌊',
+    W/2,228,17,'#fff','center',1);
+  text('Click / tap a sailor → blue tiles = move → red tiles = attack range → click a foe, or fire a skill (keys 1–5).',
+    W/2,258,15,'#e0f2f1','center');
+  text('Crates give cover · high platforms +range · powder kegs explode · nets, pulls and riptides feed foes to the flood.',
+    W/2,282,15,'#e0f2f1','center');
+  text('Keyboard: arrows + Enter · Tab next sailor · E end turn.   Touch: tap everything.',
+    W/2,306,14,'#90caf9','center');
+  // map select = campaign chapters
+  MAPS.forEach((m,i)=>{const x=190+i*182,y=330;
+    ctx.fillStyle=i===0?'#2e7d32':'rgba(255,255,255,.14)';rr(x,y,168,52,10);ctx.fill();
+    ctx.strokeStyle='#ffd54f';ctx.stroke();
+    text(m.name.split('·')[0].trim()+' · '+m.name.split('·')[1].trim(),x+84,y+17,13,'#fff','center',1);
+    text(m.foes.length+' foes · tide/'+m.tideEvery+' rnd',x+84,y+36,11.5,'#ffe082','center');
+    buttons.push({x,y,w:168,h:52,act:'map',i});});
+  text('Pick a chapter above — or press Enter to set sail on Chapter 1 and fight through all 5 decks.',
+    W/2,414,15,'#ffd54f','center',1);
+  text('Rusher AI charges · Kiter AI keeps its distance · Guardian AI heals and holds the flock.',
+    W/2,444,13.5,'#b0bec5','center');
+}
+function drawEnd(t){
+  drawBoard(t);drawPanel(t);
+  ctx.fillStyle='rgba(2,12,24,.78)';ctx.fillRect(0,58,W,H-58);buttons=[];
+  const win=G.over!=='defeat';
+  text(G.over==='campaign'?'🏆 THE BOW IS YOURS!':win?'⚓ DECK TAKEN!':'🌊 THE DEEP CLAIMS YOU',
+    W/2,150,48,win?'#ffd54f':'#ef9a9a','center',1);
+  text(G.over==='campaign'?'All 5 decks held against the tide. The crew sails on — barely.'
+    :win?G.map.name+' cleared in '+G.round+' rounds with '+
+      G.units.filter(u=>alive(u)&&u.side==='crew').length+' sailors standing.'
+    :'Your crew went down on '+G.map.name+' in round '+G.round+'. The tide keeps what it catches.',
+    W/2,196,18,'#e1f5fe','center');
+  const opts=win&&G.over!=='campaign'
+    ?[['▶ Next deck: '+MAPS[mapIdx+1].name,'next'],['↻ Replay this deck','retry'],['⚓ Title','title']]
+    :[['↻ Try again','retry'],['⚓ Title','title']];
+  opts.forEach(([label,act],i)=>{const x=W/2-190,y=240+i*58;
+    ctx.fillStyle=i===0?'#2e7d32':'rgba(255,255,255,.16)';rr(x,y,380,46,10);ctx.fill();
+    ctx.strokeStyle='#ffd54f';ctx.stroke();
+    text(label,W/2,y+23,18,'#fff','center',1);
+    buttons.push({x,y,w:380,h:46,act});});
+}
+function draw(t){
+  ctx.save();
+  if(shake>0){ctx.translate((rnd()-.5)*shake,(rnd()-.5)*shake);shake*=.85;if(shake<.4)shake=0;}
+  drawSea(t);
+  if(screen==='title')drawTitle(t);
+  else{drawTopBar(); if(screen==='end')drawEnd(t); else {drawBoard(t);drawPanel(t);}}
+  for(const f of floaters){f.t+=1;f.y-=.7;
+    ctx.globalAlpha=clamp(1.4-f.t/55,0,1);text(f.text,f.x,f.y,16,f.col,'center',1);}
+  ctx.globalAlpha=1;floaters=floaters.filter(f=>f.t<70);
+  for(const u of (G?G.units:[]))if(u.flash>0)u.flash-=.04;
+  ctx.restore();
+  requestAnimationFrame(draw);
+}
+/* ---------------- input: mouse + touch + keyboard ---------------- */
+function fit(){const s=Math.min(innerWidth/W,innerHeight/H);
+  cv.style.width=(W*s)+'px';cv.style.height=(H*s)+'px';}
+addEventListener('resize',fit);fit();
+function toGame(e){const r=cv.getBoundingClientRect();
+  return {x:(e.clientX-r.left)*W/r.width,y:(e.clientY-r.top)*H/r.height};}
+function nextCrew(){const n=G.units.find(u=>alive(u)&&u.side==='crew'&&!u.acted);
+  G.sel=n||null;G.skill=-1;if(n)cursor={x:n.x,y:n.y};}
+function clickTile(x,y){
+  if(screen!=='battle'||G.phase!=='crew'||G.over)return;
+  cursor={x,y};const u=G.sel,clicked=unitAt(x,y),sk=selSkill();
+  if(u&&sk&&!u.acted&&!sk.self){
+    const rng=effRange(u,sk.rng);
+    const okTarget=sk.ally?(clicked&&clicked.side==='crew'):(sk.aoe?true:(clicked&&clicked.side==='foe'));
+    if(Math.abs(x-u.x)+Math.abs(y-u.y)<=rng&&okTarget){
+      u.cds[G.skill]=sk.cd;useSkill(u,sk,x,y);G.skill=-1;checkEnd();
+      if(!G.over)nextCrew();return;}
+  }
+  if(clicked&&clicked.side==='crew'&&!clicked.acted){G.sel=clicked;G.skill=-1;return;}
+  if(u&&clicked&&clicked.side==='foe'&&!u.acted&&dist(u,clicked)<=effRange(u,CLASSES[u.cls].rng)){
+    useSkill(u,CLASSES[u.cls].skills[0],x,y);checkEnd();if(!G.over)nextCrew();return;}
+  if(u&&!u.moved&&!u.fx.root&&moveTiles(u).has(key(x,y))){
+    u.x=x;u.y=y;u.moved=true;
+    if((terr(x,y)||{}).keg)explodeKeg(x,y);
+    log('👣 '+u.name+' advances to '+(x<G.flood?'the floodwater!':'dry deck.'));return;}
+  if(clicked&&clicked.side==='crew'){G.sel=clicked;G.skill=-1;}
+}
+function pressButton(b){
+  if(b.act==='map'){seed=987654;newBattle(b.i);nextCrew();}
+  else if(b.act==='end')endCrewPhase();
+  else if(b.act==='next'){newBattle(mapIdx+1);nextCrew();}
+  else if(b.act==='retry'){newBattle(mapIdx);nextCrew();}
+  else if(b.act==='title'){screen='title';}
+  else if(b.act==='skill'&&G.sel&&G.phase==='crew'){
+    const u=G.sel,sk=CLASSES[u.cls].skills[b.i];
+    if(u.acted||u.cds[b.i]>0)return;
+    if(sk.self){u.cds[b.i]=sk.cd;useSkill(u,sk,u.x,u.y);G.skill=-1;checkEnd();
+      if(!G.over)nextCrew();}
+    else G.skill=G.skill===b.i?-1:b.i;
+  }
+}
+cv.addEventListener('pointerdown',e=>{e.preventDefault();const p=toGame(e);
+  const b=buttons.find(b=>p.x>=b.x&&p.x<=b.x+b.w&&p.y>=b.y&&p.y<=b.y+b.h);
+  if(b){pressButton(b);return;}
+  const x=Math.floor((p.x-BX)/TW),y=Math.floor((p.y-BY)/TH);
+  if(x>=0&&x<COLS&&y>=0&&y<ROWS)clickTile(x,y);});
+cv.addEventListener('pointermove',e=>{const p=toGame(e);
+  const x=Math.floor((p.x-BX)/TW),y=Math.floor((p.y-BY)/TH);
+  hover=(x>=0&&x<COLS&&y>=0&&y<ROWS)?{x,y}:null;});
+addEventListener('keydown',e=>{
+  if(screen==='title'){if(e.key==='Enter'||e.key===' '){seed=987654;newBattle(0);nextCrew();}return;}
+  if(screen==='end'){if(e.key==='Enter')pressButton({act:G.over==='victory'?'next':'retry'});return;}
+  const k=e.key.toLowerCase();
+  if(e.key==='ArrowLeft')cursor.x=clamp(cursor.x-1,0,COLS-1);
+  else if(e.key==='ArrowRight')cursor.x=clamp(cursor.x+1,0,COLS-1);
+  else if(e.key==='ArrowUp')cursor.y=clamp(cursor.y-1,0,ROWS-1);
+  else if(e.key==='ArrowDown')cursor.y=clamp(cursor.y+1,0,ROWS-1);
+  else if(e.key==='Enter'||e.key===' ')clickTile(cursor.x,cursor.y);
+  else if(e.key==='Tab'){e.preventDefault();
+    const ready=G.units.filter(u=>alive(u)&&u.side==='crew'&&!u.acted);
+    if(ready.length){const i=ready.indexOf(G.sel);G.sel=ready[(i+1)%ready.length];
+      G.skill=-1;cursor={x:G.sel.x,y:G.sel.y};}}
+  else if(k>='1'&&k<='5')pressButton({act:'skill',i:+k-1});
+  else if(k==='e')endCrewPhase();
+  else if(e.key==='Escape'){G.skill=-1;}
+  hover={...cursor};
+});
+/* ---------------- deterministic screenshot scenes (?shot=…) ---------------- */
+function setupShot(kind){
+  seed=424242;
+  if(kind==='title'){screen='title';return;}
+  newBattle(kind==='skill'?2:1);
+  const put=(name,x,y,hp)=>{const u=G.units.find(o=>o.name===name);
+    if(u){u.x=x;u.y=y;if(hp)u.hp=hp;}return u;};
+  G.round=4;G.flood=2;
+  put('You · Captain',4,3,27);put('Pell',5,2,21);put('Wren',3,5,24);
+  put('Sparrow',4,1,17);put('Old Tam',5,5,28);put('Sef',3,3,19);
+  put('Fizz',8,2,13);put('Rook',7,3,22);put('Sister Pyre',10,3,20);
+  put('Vex',9,5,18);put('Moss',7,1,15);
+  addFx(G.units.find(u=>u.name==='Rook'),'mark',2);
+  addFx(G.units.find(u=>u.name==='Sparrow'),'inspired',2);
+  G.log=['🎯 Pell lines up a Harpoon Throw on Rook — 100% hit, marked prey!',
+         '🌊 THE TIDE RISES! Flood covers 2 columns of deck.'];
+  if(kind==='cover'){G.sel=G.units.find(u=>u.name==='Pell');hover={x:7,y:3};cursor={x:7,y:3};}
+  if(kind==='skill'){G.sel=G.units.find(u=>u.name==='Sef');G.skill=4;hover={x:8,y:3};cursor={x:8,y:3};
+    G.log=['🐚 Sef calls the Surge — a deck-sweeping wave that stuns and shoves foes aft!',
+           '🌊 THE TIDE RISES! Flood covers 2 columns of deck.'];}
+  if(kind==='victory'){G.units.filter(u=>u.side==='foe').forEach(u=>{u.hp=0;u.dead=true;});
+    G.over='victory';screen='end';}
+}
+const shot=new URLSearchParams(location.search).get('shot');
+if(shot)setupShot(shot);
+window.__tidebound={get G(){return G;},newBattle,clickTile,endCrewPhase,pressButton,
+  counts:{classes:CLASS_COUNT,maps:MAPS.length,skills:SKILL_COUNT,
+    passives:CLASS_COUNT,effects:EFFECT_COUNT,total:ABILITY_TOTAL}};
+requestAnimationFrame(draw);
+</script>
+</body>
+</html>
